@@ -623,7 +623,6 @@ fi
 # ── Rate limit lines ────────────────────────────────────
 rate_segments=()
 extra_segment=""
-extra_reset=""
 cache_valid="false"
 five_hour_pct=""
 five_hour_reset_at=""
@@ -736,15 +735,8 @@ if [ "$cache_valid" = "true" ]; then
     if [ "$extra_enabled" = "true" ]; then
         extra_used=$(printf "%.2f" "$extra_used_usd")
 
-        # The usage API gives no billing-cycle date, so the reset is the first
-        # day of the next month. The full form shows it with or without a
-        # monthly cap. The compact form omits it, so that line 1 stays on one
-        # row in a split pane.
-        extra_reset=$(date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-        if [ -z "$extra_reset" ]; then
-            extra_reset=$(date -d "$(date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-        fi
-
+        # The usage API gives no billing-cycle date, so the segment shows no
+        # reset. A reset date from a guess can disagree with the spend.
         extra_label="extra "
         [ "$compact" = "true" ] && extra_label="+"
         if [ "$extra_unlimited" = "true" ] && [ "$compact" = "true" ]; then
@@ -755,7 +747,6 @@ if [ "$cache_valid" = "true" ]; then
             extra_limit=$(printf "%.2f" "$extra_limit_usd")
             extra_segment="${text}${extra_label}\$${extra_used}${dim}/${reset}${text}\$${extra_limit}${reset}"
         fi
-        [ "$compact" = "true" ] || extra_segment+=$(reset_suffix "resets $extra_reset")
     fi
 fi
 

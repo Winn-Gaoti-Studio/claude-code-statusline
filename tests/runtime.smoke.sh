@@ -324,14 +324,6 @@ write_usage_json() {
   printf '%s\n' "$2" > "$1"
 }
 
-# The first day of the next month in lower case, as the billing reset shows it.
-next_billing_reset() {
-  local day
-  day=$(date -v+1m -v1d +"%b %-d" 2>/dev/null) || day=$(date -d "$(date +%Y-%m-01) +1 month" +"%b %-d")
-  printf '%s' "$day" | tr '[:upper:]' '[:lower:]'
-}
-BILLING_RESET="$(next_billing_reset)"
-
 # ISO-8601 UTC like the usage API's resets_at, on GNU or BSD date.
 iso_utc() {
   date -u -d "@$1" +%Y-%m-%dT%H:%M:%S+00:00 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%S+00:00
@@ -977,9 +969,8 @@ run_statusline "$(base_input | "$REAL_JQ" -c --argjson five "$((NOW + 2 * 3600 +
 PLAIN="$(strip_ansi "$OUTPUT")"
 assert_contains "$PLAIN" "current ══════ 55% in 2h │ weekly ══════ 22% in 3d 2h" "a window absent from stdin falls back to the cache"
 assert_contains "$PLAIN" "│ Fable ══════ 30%* in 3d 2h" "scoped weekly caps stay on line 2"
-assert_not_contains "$(printf '%s\n' "$PLAIN" | tail -n 1)" "$BILLING_RESET" "the billing reset is not on line 2"
-assert_contains "$(printf '%s\n' "$PLAIN" | head -n 1)" "│ extra \$50.00/\$50.00 resets $BILLING_RESET" \
-  "extra usage and its billing reset stay on line 1"
+assert_contains "$(printf '%s\n' "$PLAIN" | head -n 1)" "│ extra \$50.00/\$50.00" "extra usage stays on line 1"
+assert_not_contains "$PLAIN" "resets" "extra usage shows no billing reset, because the API gives none"
 
 # Prompt cache: warm countdown, cold rebuild cost, misses, and hidden states.
 new_case prompt-cache-warm
@@ -1104,8 +1095,8 @@ write_usage_json "$RUNTIME_DIR/statusline-usage-cache.json" "$COMPACT_USAGE"
 TEST_COLUMNS=100
 run_statusline "$(compact_input /workspace/harness)"
 assert_contains "$(strip_ansi "$OUTPUT")" "current ══════ 95% in 1h 38m" "100 columns keep the full form"
-assert_contains "$(strip_ansi "$OUTPUT")" "extra \$87.25 used · unlimited resets $BILLING_RESET" \
-  "an unlimited cap shows the billing reset in the full form"
+assert_contains "$(strip_ansi "$OUTPUT")" "extra \$87.25 used · unlimited" "an unlimited cap shows its spend in the full form"
+assert_not_contains "$(strip_ansi "$OUTPUT")" "resets" "an unlimited cap shows no billing reset"
 
 # Shorter dir/branch caps apply only where they keep the dir segment on the
 # model/context row, or where the full-cap segment overflows a row of its own.
@@ -1196,7 +1187,11 @@ assert_equal "$(strip_ansi "$OUTPUT")" "$(printf '%s\n' "Claude Opus high │ 42
 new_case wide-columns
 write_usage "$RUNTIME_DIR/statusline-usage-cache.json" 11 22
 TEST_COLUMNS=200
-run_statusline "$WARM_INPUT"
+# Build the input again: the earlier one counts down from an older clock.
+NOW="$(date +%s)"
+WIDE_INPUT="$(base_input | "$REAL_JQ" -c --argjson exp "$((NOW + 52 * 60 + 30))" \
+  '.prompt_cache = {caching_observed: true, warm: true, ttl: "1h", expires_at: $exp, hit_ratio: 0.914, misses: 0, last_miss_cause: null, recache_tokens_if_cold: 45000}')"
+run_statusline "$WIDE_INPUT"
 PLAIN="$(strip_ansi "$OUTPUT")"
 assert_contains "$PLAIN" "current ══════ 11%" "wide terminal keeps full-width usage bars"
 assert_equal "$(printf '%s\n' "$PLAIN" | wc -l | tr -d ' ')" "3" "wide terminal keeps line 2 on one row"
