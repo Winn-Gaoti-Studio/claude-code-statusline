@@ -266,6 +266,7 @@ new_case() {
   FAKE_CURL_FAIL=0
   TEST_OAUTH_TOKEN=""
   TEST_COLUMNS=""
+  TEST_COMPACT_WINDOW=""
   mkdir -p "$HOME_DIR/.claude/lib" "$FAKE_BIN"
   ln -s "$STATUSLINE_SOURCE" "$HOME_DIR/.claude/statusline.sh"
   ln -s "$HELPER_SOURCE" "$HOME_DIR/.claude/lib/statusline-cache.sh"
@@ -307,6 +308,7 @@ run_statusline() {
     FAKE_CURL_BLOCK="${FAKE_CURL_BLOCK:-0}" \
     FAKE_CURL_FAIL="${FAKE_CURL_FAIL:-0}" \
     ${TEST_COLUMNS:+COLUMNS="$TEST_COLUMNS"} \
+    ${TEST_COMPACT_WINDOW:+CLAUDE_CODE_AUTO_COMPACT_WINDOW="$TEST_COMPACT_WINDOW"} \
     ${TEST_GIT_TTL:+CLAUDE_STATUSLINE_GIT_TTL="$TEST_GIT_TTL"} \
     ${TEST_GIT_DIR:+GIT_DIR="$TEST_GIT_DIR"} \
     bash --noprofile --norc "$HOME_DIR/.claude/statusline.sh" 2>"$STDERR_FILE")" || STATUS=$?
@@ -1023,6 +1025,82 @@ new_case ultracode-off
 printf '{"ultracode": false}\n' > "$HOME_DIR/.claude/settings.json"
 run_statusline "$(base_input)"
 assert_not_contains "$(strip_ansi "$OUTPUT")" "ultracode" "no ultracode word when it is off"
+
+# Since Claude Code 2.1.336, used_percentage is a percentage of the
+# auto-compact window. The stdin has no field for that window, so the script
+# reads the configured window and uses it only when it agrees with
+# used_percentage. The full model window then follows in parentheses.
+compact_window_input() {
+  base_input | "$REAL_JQ" -c --argjson pct "$1" --arg id "${2:-claude-opus-5-5}" '.model.id = $id
+    | .context_window = {context_window_size: 1000000, used_percentage: $pct, current_usage: {input_tokens: 1000, cache_creation_input_tokens: 0, cache_read_input_tokens: 200000}}'
+}
+
+new_case compact-window-model-setting
+printf '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 500000}}}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "a per-model auto-compact window becomes the denominator"
+
+new_case compact-window-1m-model-id
+printf '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 500000}}}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2 'claude-opus-5-5[1m]')"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "a [1m] model ID uses the entry of its canonical name"
+
+new_case compact-window-top-level-string
+printf '{"autoCompactWindow": "500k"}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "a top-level auto-compact window with a k suffix becomes the denominator"
+
+new_case compact-window-dated-model-id
+printf '{"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 500000}}}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2 'claude-opus-5-5-20261101')"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "a dated model ID uses the entry of its canonical name"
+
+new_case compact-window-thousands
+printf '{"autoCompactWindow": 500}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "an auto-compact window in thousands becomes the denominator"
+
+new_case compact-window-m-suffix
+printf '{"autoCompactWindow": "0.5M"}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "an auto-compact window with an M suffix becomes the denominator"
+
+new_case compact-window-env
+TEST_COMPACT_WINDOW=500000
+printf '{"autoCompactWindow": 800000}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k(1.0m) │" \
+  "the environment auto-compact window comes before the settings"
+
+new_case compact-window-unset
+run_statusline "$(compact_window_input 20.1)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 20% 201k/1.0m │" \
+  "without an auto-compact window the model window is the denominator"
+
+new_case compact-window-mismatch
+printf '{"autoCompactWindow": 500000}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 20.1)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 20% 201k/1.0m │" \
+  "the script ignores an auto-compact window that disagrees with used_percentage"
+
+new_case compact-window-auto
+printf '{"autoCompactWindow": "auto"}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 20.1)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 20% 201k/1.0m │" \
+  "an auto value gives no denominator"
+
+new_case compact-window-narrow
+TEST_COLUMNS=81
+printf '{"autoCompactWindow": 500000}\n' > "$HOME_DIR/.claude/settings.json"
+run_statusline "$(compact_window_input 40.2)"
+assert_contains "$(strip_ansi "$OUTPUT" | head -n 1)" "│ 40% 201k/500k │" \
+  "the compact form shows no model window"
 
 # COLUMNS wraps segments onto extra rows, and below 100 columns it shortens
 # bars and selects the compact form. Without COLUMNS every line stays one row

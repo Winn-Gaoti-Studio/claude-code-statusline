@@ -360,7 +360,9 @@ eval "$(jq -r '
   (.prompt_cache | obj) as $pc |
   "model_name="   + (.model.display_name // "Claude" | @sh),
   "size="         + (.context_window.context_window_size // 0 | tostring | @sh),
+  "model_id="     + (.model.id // "" | tostring | @sh),
   "pct_used="     + (.context_window.used_percentage // 0 | floor | tostring | @sh),
+  "pct_raw="      + ((.context_window.used_percentage | num | tostring) // "" | @sh),
   "input_tokens=" + (.context_window.current_usage.input_tokens // 0 | tostring | @sh),
   "cache_create=" + (.context_window.current_usage.cache_creation_input_tokens // 0 | tostring | @sh),
   "cache_read="     + (.context_window.current_usage.cache_read_input_tokens // 0 | tostring | @sh),
@@ -450,6 +452,63 @@ if [ -f "$settings_path" ]; then
     ultracode_enabled=$(jq -r '.ultracode // false' "$settings_path" 2>/dev/null)
 fi
 [ "$ultracode_enabled" = "true" ] || ultracode_enabled="false"
+
+# Since Claude Code 2.1.336, used_percentage is a percentage of the
+# auto-compact window, not of context_window_size. The stdin has no field for
+# the auto-compact window. Thus the script examines the configured windows in
+# this order: CLAUDE_CODE_AUTO_COMPACT_WINDOW, the modelSettings entry of the
+# model, and the top-level autoCompactWindow. It uses the first window that
+# agrees with used_percentage. If no window agrees, the denominator stays
+# context_window_size.
+normalize_window() {
+    # Prints a window value ("500000", "500k", "1M", or "500" thousands) as a
+    # count. Prints nothing for "auto" or a value that is not a number.
+    local v
+    v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$v" in
+        *k) awk -v n="${v%k}" 'BEGIN { if (n ~ /^[0-9]+(\.[0-9]+)?$/) printf "%d", n * 1000 }' ;;
+        *m) awk -v n="${v%m}" 'BEGIN { if (n ~ /^[0-9]+(\.[0-9]+)?$/) printf "%d", n * 1000000 }' ;;
+        ''|*[!0-9]*) ;;
+        *) if [ "$v" -lt 100000 ]; then printf '%d' $(( v * 1000 )); else printf '%d' "$v"; fi ;;
+    esac
+}
+
+compact_window=""
+if [ -n "$pct_raw" ] && [ "$current" -gt 0 ]; then
+    window_candidates="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}"
+    # modelSettings uses the canonical model name. Remove a "[1m]" suffix
+    # and a date suffix from the model ID to get that name.
+    model_key=${model_id%%\[*}
+    model_key=${model_key%-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]}
+    if [ -f "$settings_path" ]; then
+        window_candidates+=$'\n'$(jq -r --arg m "$model_key" '
+          (.modelSettings[$m].autoCompactWindow? // empty), (.autoCompactWindow // empty) | tostring
+        ' "$settings_path" 2>/dev/null)
+    fi
+    while IFS= read -r candidate; do
+        window=$(normalize_window "$candidate")
+        [ -n "$window" ] || continue
+        # The window must be smaller than the model window. It must also give
+        # used_percentage within one point, and nearer than the model window.
+        if awk -v c="$current" -v w="$window" -v s="$size" -v p="$pct_raw" 'BEGIN {
+            if (w <= 0 || w >= s) exit 1
+            dw = c * 100 / w - p; if (dw < 0) dw = -dw
+            ds = c * 100 / s - p; if (ds < 0) ds = -ds
+            exit !(dw <= 1 && dw < ds)
+        }'; then
+            compact_window=$window
+            break
+        fi
+    done <<< "$window_candidates"
+fi
+if [ -n "$compact_window" ]; then
+    # The compact form leaves out the model window to keep the row short.
+    if [ "$compact" = "true" ]; then
+        total_tokens=$(format_tokens "$compact_window")
+    else
+        total_tokens="$(format_tokens "$compact_window")($(format_tokens "$size"))"
+    fi
+fi
 
 # ── LINE 1: Model+Effort │ Context % │ Directory (branch) ──
 pct_color=$(color_for_pct "$pct_used")
